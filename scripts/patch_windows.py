@@ -271,6 +271,43 @@ def patch_native_audio_tool(path: Path):
     print(f"Patched {path}")
 
 
+def patch_native_audio_pipeline(path: Path):
+    text = path.read_text(encoding='utf-8')
+    old = 'positions.insert(positions.end(),{p.t,p.y,p.x});'
+    new = 'positions.insert(positions.end(),{static_cast<int32_t>(p.t),static_cast<int32_t>(p.y),static_cast<int32_t>(p.x)});'
+    assert old in text, "native_audio_pipeline.h positions.insert anchor not found"
+    text = text.replace(old, new, 1)
+    path.write_text(text, encoding='utf-8')
+    print(f"Patched {path}")
+
+
+def patch_native_runner(path: Path):
+    text = path.read_text(encoding='utf-8')
+    old_env = (
+        '            if (!std::getenv("GGML_CUDA_DISABLE_GRAPHS")) setenv("GGML_CUDA_DISABLE_GRAPHS","1",0);\n'
+        '            if (!std::getenv("GGML_CUDA_CUBLAS_COMPUTE_TYPE")) setenv("GGML_CUDA_CUBLAS_COMPUTE_TYPE","f32",0);'
+    )
+    new_env = (
+        '#ifdef _WIN32\n'
+        '            if (!std::getenv("GGML_CUDA_DISABLE_GRAPHS")) _putenv_s("GGML_CUDA_DISABLE_GRAPHS","1");\n'
+        '            if (!std::getenv("GGML_CUDA_CUBLAS_COMPUTE_TYPE")) _putenv_s("GGML_CUDA_CUBLAS_COMPUTE_TYPE","f32");\n'
+        '#else\n'
+        '            if (!std::getenv("GGML_CUDA_DISABLE_GRAPHS")) setenv("GGML_CUDA_DISABLE_GRAPHS","1",0);\n'
+        '            if (!std::getenv("GGML_CUDA_CUBLAS_COMPUTE_TYPE")) setenv("GGML_CUDA_CUBLAS_COMPUTE_TYPE","f32",0);\n'
+        '#endif'
+    )
+    assert old_env in text, "native_runner.cpp setenv anchor not found"
+    text = text.replace(old_env, new_env, 1)
+
+    old_pos = 'checked_positions.insert(checked_positions.end(), {pos.t, pos.y, pos.x});'
+    new_pos = 'checked_positions.insert(checked_positions.end(), {static_cast<int32_t>(pos.t), static_cast<int32_t>(pos.y), static_cast<int32_t>(pos.x)});'
+    assert old_pos in text, "native_runner.cpp checked_positions.insert anchor not found"
+    text = text.replace(old_pos, new_pos, 1)
+
+    path.write_text(text, encoding='utf-8')
+    print(f"Patched {path}")
+
+
 def patch_cmake(path: Path):
     text = path.read_text(encoding='utf-8')
     anchor = 'set(CMAKE_CXX_STANDARD_REQUIRED ON)\n'
@@ -304,7 +341,9 @@ def main():
     native_dir = Path(sys.argv[1]).resolve()
     patch_native_video(native_dir / 'include' / 'native_video.h')
     patch_native_audio_features(native_dir / 'include' / 'native_audio_features.h')
+    patch_native_audio_pipeline(native_dir / 'include' / 'native_audio_pipeline.h')
     patch_native_cli(native_dir / 'include' / 'native_cli.h')
+    patch_native_runner(native_dir / 'src' / 'native_runner.cpp')
     patch_native_audio_tool(native_dir / 'src' / 'native_audio_tool.cpp')
     patch_cmake(native_dir / 'CMakeLists.txt')
     refresh_source_manifest(native_dir)
