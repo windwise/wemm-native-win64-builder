@@ -1,0 +1,155 @@
+name: Build WeMM-Native Windows x64
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Bundle version'
+        required: true
+        default: '1.0.0'
+      cuda_architectures:
+        description: 'CUDA architectures (semicolon-separated)'
+        required: true
+        default: '75;80;86;89'
+
+jobs:
+  build:
+    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: [cpu, cuda12]
+
+    steps:
+      - name: Checkout builder repo
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install CUDA 12.6 Toolkit (cuda12 only)
+        if: matrix.backend == 'cuda12'
+        uses: Jimver/cuda-toolkit@v0.2.23
+        with:
+          cuda: '12.6.3'
+          sub-packages: '["nvcc_12.6","cudart_12.6","cublas_12.6","cublas_dev_12.6","curand_dev_12.6","cccl_12.6","visual_studio_integration_12.6"]'
+
+      - name: Clone Tencent/WeMM-Video and apply Windows patch
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git clone --depth 1 https://github.com/Tencent/WeMM-Video.git upstream
+          python scripts/patch_windows.py upstream/native
+
+      - name: Fetch pinned llama.cpp revision
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $lock = Get-Content upstream/native/llama.cpp.lock.json -Raw | ConvertFrom-Json
+          $llamaDir = Join-Path (Get-Location) "upstream/native/vendor/llama.cpp"
+          git init $llamaDir
+          git -C $llamaDir remote add origin $lock.repository
+          git -C $llamaDir fetch --depth=1 origin $lock.revision
+          git -C $llamaDir checkout --detach FETCH_HEAD
+          python upstream/native/verify.py --llama-source $llamaDir
+
+      - name: Configure and build wemm-native (${{ matrix.backend }})
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $backend = "${{ matrix.backend }}"
+          $nativeDir = Join-Path (Get-Location) "upstream/native"
+          $llamaDir = Join-Path $nativeDir "vendor/llama.cpp"
+          $buildDir = Join-Path (Get-Location) "build-$backend"
+          $installDir = Join-Path (Get-Location) "install-$backend"
+
+          $cmakeArgs = @(
+            '-S', $nativeDir,
+            '-B', $buildDir,
+            '-G', 'Visual Studio 17 2022',
+            '-A', 'x64',
+            "-DLLAMA_CPP_DIR=$llamaDir",
+            "-DCMAKE_INSTALL_PREFIX=$installDir"
+          )
+
+          if ($backend -eq 'cuda12') {
+            $arch = "${{ inputs.cuda_architectures || '75;80;86;89' }}"
+            $cmakeArgs += '-DGGML_CUDA=ON'
+            $cmakeArgs += "-DCMAKE_CUDA_ARCHITECTURES=$arch"
+          } else {
+            $cmakeArgs += '-DGGML_CUDA=OFF'
+          }
+
+          cmake @cmakeArgs
+          if ($LASTEXITCODE -ne 0) { throw "CMake configure failed" }
+
+          cmake --build $buildDir --config Release --target wemm-native wemm-native-audio --parallel 4
+          if ($LASTEXITCODE -ne 0) { throw "CMake build failed" }
+
+          cmake --install $buildDir --config Release
+          if ($LASTEXITCODE -ne 0) { throw "CMake install failed" }
+
+      - name: Stage runtime bundle, self-test and package zip
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $backend = "${{ matrix.backend }}"
+          $version = "${{ inputs.version || '1.0.0' }}"
+          $buildDir = Join-Path (Get-Location) "build-$backend"
+          $installBin = Join-Path (Get-Location) "install-$backend/bin"
+          $stageDir = Join-Path (Get-Location) "dist/$backend"
+          New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+
+          # Copy built executables and DLLs from install/bin and build/bin/Release
+          foreach ($src in @($installBin, (Join-Path $buildDir "bin/Release"))) {
+            if (Test-Path $src) {
+              Copy-Item (Join-Path $src "*.exe") $stageDir -Force -ErrorAction SilentlyContinue
+              Copy-Item (Join-Path $src "*.dll") $stageDir -Force -ErrorAction SilentlyContinue
+            }
+          }
+
+          # Copy CUDA 12 redistributable runtime DLLs for cuda12 build
+          if ($backend -eq 'cuda12' -and $env:CUDA_PATH) {
+            $cudaBin = Join-Path $env:CUDA_PATH "bin"
+            foreach ($dll in @("cudart64_12.dll", "cublas64_12.dll", "cublasLt64_12.dll")) {
+              $p = Join-Path $cudaBin $dll
+              if (Test-Path $p) { Copy-Item $p $stageDir -Force }
+            }
+          }
+
+          # Copy Apache-2.0 / third-party notices
+          foreach ($doc in @("upstream/LICENSE", "upstream/THIRD_PARTY_NOTICES.md", "upstream/native/THIRD_PARTY_NOTICES.md")) {
+            if (Test-Path $doc) {
+              $destName = if ($doc -like "upstream/native/*") { "NATIVE_THIRD_PARTY_NOTICES.md" } else { Split-Path $doc -Leaf }
+              Copy-Item $doc (Join-Path $stageDir $destName) -Force
+            }
+          }
+
+          Write-Host "Staged files:"
+          Get-ChildItem $stageDir | Select-Object Name, Length | Format-Table -AutoSize
+
+          # Self-test wemm-native.exe --help
+          $exe = Join-Path $stageDir "wemm-native.exe"
+          if (-not (Test-Path $exe)) { throw "wemm-native.exe missing from staging dir" }
+          & $exe --help
+          if ($LASTEXITCODE -ne 0) { throw "wemm-native.exe --help failed with exit code $LASTEXITCODE" }
+
+          # Generate bundle-manifest.json
+          python scripts/generate_bundle_manifest.py --dir $stageDir --backend $backend --version $version
+
+          # Package zip
+          $zipName = "wemm-native-win64-$backend-v$version.zip"
+          $zipPath = Join-Path (Get-Location) "dist/$zipName"
+          Compress-Archive -Path (Join-Path $stageDir "*") -DestinationPath $zipPath -CompressionLevel Optimal
+          Write-Host "Packaged: $zipPath ($((Get-Item $zipPath).Length) bytes)"
+
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: wemm-native-win64-${{ matrix.backend }}-v${{ inputs.version || '1.0.0' }}
+          path: dist/wemm-native-win64-${{ matrix.backend }}-v${{ inputs.version || '1.0.0' }}.zip
+          retention-days: 30
