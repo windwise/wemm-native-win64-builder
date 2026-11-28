@@ -209,6 +209,7 @@ def patch_native_video(path: Path):
     text = text.replace('pipe_process probe({"ffprobe",', 'pipe_process probe({resolve_ffprobe_cmd(),')
     text = text.replace('pipe_process counter({"ffprobe",', 'pipe_process counter({resolve_ffprobe_cmd(),')
     text = text.replace('pipe_process decode({"ffmpeg",', 'pipe_process decode({resolve_ffmpeg_cmd(),')
+    text = text.replace('"-vsync","0"', '"-fps_mode","passthrough"')
 
     path.write_text(text, encoding='utf-8')
     print(f"Patched {path}")
