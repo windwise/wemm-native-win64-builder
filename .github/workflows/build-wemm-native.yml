@@ -36,13 +36,14 @@ jobs:
         uses: Jimver/cuda-toolkit@v0.2.23
         with:
           cuda: '12.6.3'
-          sub-packages: '["nvcc_12.6","cudart_12.6","cublas_12.6","cublas_dev_12.6","curand_dev_12.6","cccl_12.6","visual_studio_integration_12.6"]'
+          use-github-cache: false
+          sub-packages: '["nvcc","cudart","cublas","cublas_dev","curand_dev","visual_studio_integration"]'
 
       - name: Clone Tencent/WeMM-Video and apply Windows patch
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          git clone --depth 1 https://github.com/Tencent/WeMM-Video.git upstream
+          git clone -c core.autocrlf=false --depth 1 https://github.com/Tencent/WeMM-Video.git upstream
           python scripts/patch_windows.py upstream/native
 
       - name: Fetch pinned llama.cpp revision
@@ -52,6 +53,7 @@ jobs:
           $lock = Get-Content upstream/native/llama.cpp.lock.json -Raw | ConvertFrom-Json
           $llamaDir = Join-Path (Get-Location) "upstream/native/vendor/llama.cpp"
           git init $llamaDir
+          git -C $llamaDir config core.autocrlf false
           git -C $llamaDir remote add origin $lock.repository
           git -C $llamaDir fetch --depth=1 origin $lock.revision
           git -C $llamaDir checkout --detach FETCH_HEAD
