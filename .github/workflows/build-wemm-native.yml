@@ -12,7 +12,7 @@ on:
       cuda_architectures:
         description: 'CUDA architectures (semicolon-separated)'
         required: true
-        default: '75;80;86;89'
+        default: '75;86;89'
 
 jobs:
   build:
@@ -79,7 +79,7 @@ jobs:
           )
 
           if ($backend -eq 'cuda12') {
-            $arch = "${{ inputs.cuda_architectures || '75;80;86;89' }}"
+            $arch = "${{ inputs.cuda_architectures || '75;86;89' }}"
             $cmakeArgs += '-DGGML_CUDA=ON'
             $cmakeArgs += "-DCMAKE_CUDA_ARCHITECTURES=$arch"
           } else {
@@ -134,11 +134,16 @@ jobs:
           Write-Host "Staged files:"
           Get-ChildItem $stageDir | Select-Object Name, Length | Format-Table -AutoSize
 
-          # Self-test wemm-native.exe --help
+          # Self-test wemm-native.exe --help (skip on GPU-less runner for cuda12 since nvcuda.dll is driver-provided)
           $exe = Join-Path $stageDir "wemm-native.exe"
           if (-not (Test-Path $exe)) { throw "wemm-native.exe missing from staging dir" }
-          & $exe --help
-          if ($LASTEXITCODE -ne 0) { throw "wemm-native.exe --help failed with exit code $LASTEXITCODE" }
+          if ($backend -eq 'cpu') {
+            & $exe --help
+            if ($LASTEXITCODE -ne 0) { throw "wemm-native.exe --help failed with exit code $LASTEXITCODE" }
+          } else {
+            if (-not (Test-Path (Join-Path $stageDir "ggml-cuda.dll"))) { throw "ggml-cuda.dll missing from staging dir" }
+            Write-Host "Skipping runtime --help on GPU-less runner (nvcuda.dll is provided by target NVIDIA driver)."
+          }
 
           # Generate bundle-manifest.json
           python scripts/generate_bundle_manifest.py --dir $stageDir --backend $backend --version $version
